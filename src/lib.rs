@@ -3,6 +3,11 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use syntect::{
+    easy::HighlightLines,
+    highlighting::{Style as SyntectStyle, Theme, ThemeSet},
+    parsing::SyntaxSet,
+};
 use textwrap::Options as WrapOptions;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,6 +31,7 @@ pub enum AnsiColor {
     Cyan,
     Green,
     Magenta,
+    Rgb(u8, u8, u8),
     Yellow,
 }
 
@@ -160,6 +166,7 @@ fn ratatui_style(style: SpanStyle) -> Style {
             AnsiColor::Cyan => Color::Cyan,
             AnsiColor::Green => Color::Green,
             AnsiColor::Magenta => Color::Magenta,
+            AnsiColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
             AnsiColor::Yellow => Color::Yellow,
         });
     }
@@ -167,7 +174,6 @@ fn ratatui_style(style: SpanStyle) -> Style {
     output
 }
 
-#[derive(Clone, Debug)]
 struct MarkdownRenderer {
     lines: Vec<StyledLine>,
     current: StyledLine,
@@ -175,7 +181,8 @@ struct MarkdownRenderer {
     list_stack: Vec<ListState>,
     table: Option<TableState>,
     pending_link: Option<String>,
-    in_code_block: bool,
+    code_block: Option<CodeBlock>,
+    highlighter: CodeHighlighter,
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +199,17 @@ struct TableState {
     header_done: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct CodeBlock {
+    language: Option<String>,
+    content: String,
+}
+
+struct CodeHighlighter {
+    syntax_set: SyntaxSet,
+    theme: Theme,
+}
+
 impl MarkdownRenderer {
     fn new() -> Self {
         Self {
@@ -201,7 +219,8 @@ impl MarkdownRenderer {
             list_stack: Vec::new(),
             table: None,
             pending_link: None,
-            in_code_block: false,
+            code_block: None,
+            highlighter: CodeHighlighter::new(),
         }
     }
 
@@ -258,13 +277,14 @@ impl MarkdownRenderer {
             }
             Tag::CodeBlock(kind) => {
                 self.flush_current();
-                self.in_code_block = true;
-                self.style.code = true;
-                let label = match kind {
-                    CodeBlockKind::Fenced(lang) if !lang.is_empty() => format!("```{}", lang),
-                    _ => "```".to_string(),
+                let language = match kind {
+                    CodeBlockKind::Fenced(lang) => code_language(&lang),
+                    CodeBlockKind::Indented => None,
                 };
-                self.lines.push(styled_plain(label, self.style));
+                self.code_block = Some(CodeBlock {
+                    language,
+                    content: String::new(),
+                });
             }
             Tag::List(start) => self.list_stack.push(ListState { next_number: start }),
             Tag::Item => {
@@ -338,11 +358,10 @@ impl MarkdownRenderer {
                 self.style.dim = false;
             }
             TagEnd::CodeBlock => {
-                self.flush_current();
-                self.lines.push(styled_plain("```", self.style));
+                if let Some(block) = self.code_block.take() {
+                    self.lines.extend(self.highlighter.highlight(block));
+                }
                 self.push_blank();
-                self.style.code = false;
-                self.in_code_block = false;
             }
             TagEnd::List(_) => {
                 self.flush_current();
@@ -408,21 +427,16 @@ impl MarkdownRenderer {
     }
 
     fn push_text(&mut self, text: &str) {
+        if let Some(block) = &mut self.code_block {
+            block.content.push_str(text);
+            return;
+        }
+
         if let Some(table) = &mut self.table {
             if table.in_cell {
                 table.current_cell.push_str(text);
                 return;
             }
-        }
-
-        if self.in_code_block {
-            for (index, line) in text.lines().enumerate() {
-                if index > 0 {
-                    self.flush_current();
-                }
-                self.push_styled(line, self.style);
-            }
-            return;
         }
 
         self.push_styled(text, self.style);
@@ -498,6 +512,98 @@ fn styled_plain(text: impl Into<String>, style: SpanStyle) -> StyledLine {
             style,
         }],
     }
+}
+
+impl CodeHighlighter {
+    fn new() -> Self {
+        let syntax_set = SyntaxSet::load_defaults_newlines();
+        let theme_set = ThemeSet::load_defaults();
+        let theme = theme_set
+            .themes
+            .get("base16-ocean.dark")
+            .or_else(|| theme_set.themes.values().next())
+            .cloned()
+            .unwrap_or_default();
+
+        Self { syntax_set, theme }
+    }
+
+    fn highlight(&self, block: CodeBlock) -> Vec<StyledLine> {
+        let Some(language) = block.language.as_deref() else {
+            return plain_code_lines(&block.content);
+        };
+        let Some(syntax) = self
+            .syntax_set
+            .find_syntax_by_token(language)
+            .or_else(|| self.syntax_set.find_syntax_by_extension(language))
+        else {
+            return plain_code_lines(&block.content);
+        };
+
+        let mut highlighter = HighlightLines::new(syntax, &self.theme);
+        block
+            .content
+            .lines()
+            .map(|line| {
+                let ranges = highlighter
+                    .highlight_line(line, &self.syntax_set)
+                    .unwrap_or_else(|_| Vec::new());
+                if ranges.is_empty() {
+                    styled_plain(line, code_style())
+                } else {
+                    StyledLine {
+                        spans: ranges
+                            .into_iter()
+                            .map(|(style, text)| StyledSpan {
+                                text: text.to_string(),
+                                style: syntect_span_style(style),
+                            })
+                            .collect(),
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+fn plain_code_lines(content: &str) -> Vec<StyledLine> {
+    content
+        .lines()
+        .map(|line| styled_plain(line, code_style()))
+        .collect()
+}
+
+fn code_style() -> SpanStyle {
+    SpanStyle {
+        code: true,
+        ..SpanStyle::default()
+    }
+}
+
+fn syntect_span_style(style: SyntectStyle) -> SpanStyle {
+    SpanStyle {
+        bold: style
+            .font_style
+            .contains(syntect::highlighting::FontStyle::BOLD),
+        italic: style
+            .font_style
+            .contains(syntect::highlighting::FontStyle::ITALIC),
+        code: true,
+        dim: false,
+        color: Some(AnsiColor::Rgb(
+            style.foreground.r,
+            style.foreground.g,
+            style.foreground.b,
+        )),
+    }
+}
+
+fn code_language(language: &str) -> Option<String> {
+    language
+        .split_whitespace()
+        .next()
+        .filter(|token| !token.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn heading_depth(level: HeadingLevel) -> usize {
@@ -577,10 +683,45 @@ mod tests {
             .join("\n");
 
         assert!(text.contains("- one"));
-        assert!(text.contains("```rs"));
         assert!(text.contains("fn main() {}"));
+        assert!(!text.contains("```"));
         assert!(text.contains("| A | B |"));
         assert!(text.contains("| 1 | 2 |"));
+    }
+
+    #[test]
+    fn highlights_known_language_code_blocks() {
+        let doc = render_markdown("```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n");
+        let text = doc.lines.iter().map(StyledLine::text).collect::<Vec<_>>();
+
+        assert!(text.iter().any(|line| line.contains("fn main")));
+        assert!(!text.iter().any(|line| line.contains("```")));
+        assert!(doc.lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| matches!(span.style.color, Some(AnsiColor::Rgb(_, _, _))))
+        }));
+    }
+
+    #[test]
+    fn renders_unknown_and_unlabeled_code_blocks_without_fences() {
+        let doc = render_markdown("```madeuplang\nalpha\n```\n\n```\nbeta\n```\n");
+        let text = doc
+            .lines
+            .iter()
+            .map(StyledLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(text.contains("alpha"));
+        assert!(text.contains("beta"));
+        assert!(!text.contains("```"));
+        assert!(
+            doc.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.text == "alpha" && span.style.code)
+        );
     }
 
     #[test]
