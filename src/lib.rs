@@ -3,11 +3,6 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
-use syntect::{
-    easy::HighlightLines,
-    highlighting::{Style as SyntectStyle, Theme, ThemeSet},
-    parsing::SyntaxSet,
-};
 use textwrap::Options as WrapOptions;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -23,6 +18,7 @@ pub struct SpanStyle {
     pub code: bool,
     pub dim: bool,
     pub color: Option<AnsiColor>,
+    pub background: Option<AnsiColor>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +27,7 @@ pub enum AnsiColor {
     Cyan,
     Green,
     Magenta,
+    Red,
     Rgb(u8, u8, u8),
     Yellow,
 }
@@ -72,15 +69,27 @@ pub fn render_markdown(source: &str) -> RenderedDocument {
 pub fn wrap_lines(lines: &[StyledLine], width: u16) -> Vec<StyledLine> {
     let width = usize::from(width.max(1));
     let mut wrapped = Vec::new();
+    let mut index = 0;
 
-    for line in lines {
-        let text = line.text();
-        if text.is_empty() {
-            wrapped.push(StyledLine::default());
+    while index < lines.len() {
+        if let Some((table, next_index)) = collect_table(lines, index) {
+            wrapped.extend(wrap_table(table, width));
+            index = next_index;
             continue;
         }
 
-        let options = WrapOptions::new(width).break_words(false);
+        let line = &lines[index];
+        let text = line.text();
+        if text.is_empty() {
+            wrapped.push(StyledLine::default());
+            index += 1;
+            continue;
+        }
+
+        let indent = continuation_indent(&text);
+        let options = WrapOptions::new(width)
+            .break_words(false)
+            .subsequent_indent(&indent);
         let mut line_parts = textwrap::wrap(&text, options).into_iter().peekable();
         if line_parts.peek().is_none() {
             wrapped.push(StyledLine::default());
@@ -88,11 +97,218 @@ pub fn wrap_lines(lines: &[StyledLine], width: u16) -> Vec<StyledLine> {
         }
 
         for part in line_parts {
-            wrapped.push(restyle_fragment(line, part.as_ref()));
+            wrapped.push(restyle_wrapped_fragment(line, part.as_ref(), &indent));
         }
+
+        index += 1;
     }
 
     wrapped
+}
+
+#[derive(Clone, Debug)]
+enum TableRenderLine {
+    Row(Vec<StyledLine>),
+    Rule,
+}
+
+fn collect_table(lines: &[StyledLine], start: usize) -> Option<(Vec<TableRenderLine>, usize)> {
+    let mut table = Vec::new();
+    let mut index = start;
+
+    while let Some(line) = lines.get(index) {
+        if let Some(cells) = split_table_row(line) {
+            table.push(TableRenderLine::Row(cells));
+            index += 1;
+            continue;
+        }
+
+        if is_table_rule(line) && !table.is_empty() {
+            table.push(TableRenderLine::Rule);
+            index += 1;
+            continue;
+        }
+
+        break;
+    }
+
+    if table.is_empty() {
+        None
+    } else {
+        Some((table, index))
+    }
+}
+
+fn split_table_row(line: &StyledLine) -> Option<Vec<StyledLine>> {
+    let mut cells = vec![StyledLine::default()];
+    let mut saw_separator = false;
+
+    for span in &line.spans {
+        if span.text == " │ " {
+            saw_separator = true;
+            cells.push(StyledLine::default());
+        } else if let Some(cell) = cells.last_mut() {
+            cell.spans.push(span.clone());
+        }
+    }
+
+    saw_separator.then_some(cells)
+}
+
+fn is_table_rule(line: &StyledLine) -> bool {
+    let text = line.text();
+    text.contains('┼') && text.chars().all(|character| matches!(character, '─' | '┼'))
+}
+
+fn wrap_table(table: Vec<TableRenderLine>, width: usize) -> Vec<StyledLine> {
+    let column_count = table
+        .iter()
+        .filter_map(|line| match line {
+            TableRenderLine::Row(cells) => Some(cells.len()),
+            TableRenderLine::Rule => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if column_count == 0 {
+        return Vec::new();
+    }
+
+    let widths = table_column_widths(&table, column_count, width);
+    let mut output = Vec::new();
+    let mut body_row_index = 0usize;
+    let mut in_body = false;
+    for line in table {
+        match line {
+            TableRenderLine::Row(cells) => {
+                let striped = in_body && body_row_index % 2 == 0;
+                output.extend(wrap_table_row(&cells, &widths, striped));
+                if in_body {
+                    body_row_index += 1;
+                }
+            }
+            TableRenderLine::Rule => {
+                in_body = true;
+                output.push(styled_plain(format_table_rule(&widths), subtle_style()))
+            }
+        }
+    }
+    output
+}
+
+fn table_column_widths(table: &[TableRenderLine], column_count: usize, width: usize) -> Vec<usize> {
+    let separator_width = 3usize.saturating_mul(column_count.saturating_sub(1));
+    let available = width.saturating_sub(separator_width).max(column_count);
+    let mut widths = vec![1; column_count];
+
+    for line in table {
+        if let TableRenderLine::Row(cells) = line {
+            for (index, cell) in cells.iter().enumerate() {
+                widths[index] = widths[index].max(cell.text().len());
+            }
+        }
+    }
+
+    let min_width = (available / column_count).clamp(1, 8);
+    while widths.iter().sum::<usize>() > available {
+        if let Some((index, _)) = widths
+            .iter()
+            .enumerate()
+            .filter(|(_, width)| **width > min_width)
+            .max_by_key(|(_, width)| **width)
+        {
+            widths[index] -= 1;
+        } else if let Some((index, _)) = widths
+            .iter()
+            .enumerate()
+            .filter(|(_, width)| **width > 1)
+            .max_by_key(|(_, width)| **width)
+        {
+            widths[index] -= 1;
+        } else {
+            break;
+        }
+    }
+
+    widths
+}
+
+fn wrap_table_row(cells: &[StyledLine], widths: &[usize], striped: bool) -> Vec<StyledLine> {
+    let wrapped_cells = widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| {
+            cells
+                .get(index)
+                .map(|cell| wrap_table_cell(cell, *width))
+                .unwrap_or_else(|| vec![StyledLine::default()])
+        })
+        .collect::<Vec<_>>();
+    let row_height = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1);
+
+    (0..row_height)
+        .map(|row_index| {
+            let mut spans = Vec::new();
+            for (column_index, width) in widths.iter().enumerate() {
+                if column_index > 0 {
+                    spans.push(StyledSpan {
+                        text: " │ ".to_string(),
+                        style: subtle_style(),
+                    });
+                }
+
+                if let Some(line) = wrapped_cells[column_index].get(row_index) {
+                    let line_width = line.text().len();
+                    spans.extend(line.spans.clone());
+                    if *width > line_width {
+                        spans.push(StyledSpan {
+                            text: " ".repeat(*width - line_width),
+                            style: SpanStyle::default(),
+                        });
+                    }
+                } else {
+                    spans.push(StyledSpan {
+                        text: " ".repeat(*width),
+                        style: SpanStyle::default(),
+                    });
+                }
+            }
+            let line = StyledLine { spans };
+            if striped {
+                stripe_table_line(line)
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+fn stripe_table_line(mut line: StyledLine) -> StyledLine {
+    for span in &mut line.spans {
+        span.style.background = span.style.background.or(Some(table_stripe_color()));
+    }
+    line
+}
+
+fn wrap_table_cell(cell: &StyledLine, width: usize) -> Vec<StyledLine> {
+    if width == 0 {
+        return vec![StyledLine::default()];
+    }
+
+    let text = cell.text();
+    if text.is_empty() {
+        return vec![StyledLine::default()];
+    }
+
+    let options = WrapOptions::new(width).break_words(true);
+    let parts = textwrap::wrap(&text, options);
+    if parts.is_empty() {
+        vec![StyledLine::default()]
+    } else {
+        parts
+            .into_iter()
+            .map(|part| restyle_fragment(cell, part.as_ref()))
+            .collect()
+    }
 }
 
 pub fn to_ratatui_line(line: &StyledLine) -> Line<'static> {
@@ -102,6 +318,22 @@ pub fn to_ratatui_line(line: &StyledLine) -> Line<'static> {
             .map(|span| Span::styled(span.text.clone(), ratatui_style(span.style)))
             .collect::<Vec<_>>(),
     )
+}
+
+fn restyle_wrapped_fragment(source: &StyledLine, fragment: &str, indent: &str) -> StyledLine {
+    if !indent.is_empty() && fragment.starts_with(indent) {
+        let mut line = restyle_fragment(source, &fragment[indent.len()..]);
+        line.spans.insert(
+            0,
+            StyledSpan {
+                text: indent.to_string(),
+                style: subtle_style(),
+            },
+        );
+        return line;
+    }
+
+    restyle_fragment(source, fragment)
 }
 
 fn restyle_fragment(source: &StyledLine, fragment: &str) -> StyledLine {
@@ -145,6 +377,28 @@ fn leading_offset(source: &str, fragment: &str) -> usize {
     source.find(fragment).unwrap_or(0)
 }
 
+fn continuation_indent(text: &str) -> String {
+    let leading = text.len() - text.trim_start().len();
+    let trimmed = &text[leading..];
+    if trimmed.starts_with("• ")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("┃ ")
+    {
+        return " ".repeat(leading + 2);
+    }
+
+    let marker_width = trimmed
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .count();
+    if marker_width > 0 && trimmed[marker_width..].starts_with(". ") {
+        return " ".repeat(leading + marker_width + 2);
+    }
+
+    " ".repeat(leading)
+}
+
 fn ratatui_style(style: SpanStyle) -> Style {
     let mut output = Style::default();
 
@@ -153,9 +407,6 @@ fn ratatui_style(style: SpanStyle) -> Style {
     }
     if style.italic {
         output = output.add_modifier(Modifier::ITALIC);
-    }
-    if style.code {
-        output = output.fg(Color::Green);
     }
     if style.dim {
         output = output.add_modifier(Modifier::DIM);
@@ -166,6 +417,18 @@ fn ratatui_style(style: SpanStyle) -> Style {
             AnsiColor::Cyan => Color::Cyan,
             AnsiColor::Green => Color::Green,
             AnsiColor::Magenta => Color::Magenta,
+            AnsiColor::Red => Color::Red,
+            AnsiColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+            AnsiColor::Yellow => Color::Yellow,
+        });
+    }
+    if let Some(color) = style.background {
+        output = output.bg(match color {
+            AnsiColor::Blue => Color::Blue,
+            AnsiColor::Cyan => Color::Cyan,
+            AnsiColor::Green => Color::Green,
+            AnsiColor::Magenta => Color::Magenta,
+            AnsiColor::Red => Color::Red,
             AnsiColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
             AnsiColor::Yellow => Color::Yellow,
         });
@@ -192,11 +455,22 @@ struct ListState {
 
 #[derive(Clone, Debug, Default)]
 struct TableState {
-    rows: Vec<Vec<String>>,
-    current_row: Vec<String>,
-    current_cell: String,
+    rows: Vec<Vec<TableCell>>,
+    current_row: Vec<TableCell>,
+    current_cell: TableCell,
     in_cell: bool,
     header_done: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TableCell {
+    spans: Vec<StyledSpan>,
+}
+
+impl TableCell {
+    fn text(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -205,10 +479,7 @@ struct CodeBlock {
     content: String,
 }
 
-struct CodeHighlighter {
-    syntax_set: SyntaxSet,
-    theme: Theme,
-}
+struct CodeHighlighter;
 
 impl MarkdownRenderer {
     fn new() -> Self {
@@ -252,7 +523,10 @@ impl MarkdownRenderer {
             Event::HardBreak => self.flush_current(),
             Event::Rule => {
                 self.flush_current();
-                self.lines.push(StyledLine::plain("─".repeat(40)));
+                self.lines.push(styled_plain(
+                    format!("{}{}", " ".repeat(2), "─".repeat(46)),
+                    subtle_style(),
+                ));
                 self.push_blank();
             }
             Event::FootnoteReference(text) => self.push_text(&format!("[{}]", text)),
@@ -267,13 +541,15 @@ impl MarkdownRenderer {
                 self.flush_current();
                 self.style.bold = true;
                 self.style.color = Some(heading_color(level));
+                self.push_text(&" ".repeat(heading_indent(level)));
                 self.push_text(&"#".repeat(heading_depth(level)));
                 self.push_text(" ");
             }
             Tag::BlockQuote => {
                 self.flush_current();
                 self.style.dim = true;
-                self.push_text("> ");
+                self.style.color = Some(AnsiColor::Rgb(136, 151, 160));
+                self.push_text("┃ ");
             }
             Tag::CodeBlock(kind) => {
                 self.flush_current();
@@ -301,9 +577,16 @@ impl MarkdownRenderer {
                         *number += 1;
                         marker
                     }
-                    None => "- ".to_string(),
+                    None => "• ".to_string(),
                 };
-                self.push_text(&marker);
+                self.push_styled(
+                    &marker,
+                    SpanStyle {
+                        bold: true,
+                        color: Some(AnsiColor::Rgb(111, 187, 214)),
+                        ..self.style
+                    },
+                );
             }
             Tag::Emphasis => self.style.italic = true,
             Tag::Strong => self.style.bold = true,
@@ -329,7 +612,7 @@ impl MarkdownRenderer {
             Tag::TableCell => {
                 if let Some(table) = &mut self.table {
                     table.in_cell = true;
-                    table.current_cell.clear();
+                    table.current_cell = TableCell::default();
                 }
             }
             Tag::FootnoteDefinition(label) => {
@@ -356,6 +639,7 @@ impl MarkdownRenderer {
                 self.flush_current();
                 self.push_blank();
                 self.style.dim = false;
+                self.style.color = None;
             }
             TagEnd::CodeBlock => {
                 if let Some(block) = self.code_block.take() {
@@ -411,8 +695,7 @@ impl MarkdownRenderer {
                     table.in_cell = false;
                     table
                         .current_row
-                        .push(table.current_cell.trim().to_string());
-                    table.current_cell.clear();
+                        .push(trim_table_cell(std::mem::take(&mut table.current_cell)));
                 }
             }
             TagEnd::FootnoteDefinition => {
@@ -432,25 +715,30 @@ impl MarkdownRenderer {
             return;
         }
 
-        if let Some(table) = &mut self.table {
-            if table.in_cell {
-                table.current_cell.push_str(text);
-                return;
-            }
-        }
-
         self.push_styled(text, self.style);
     }
 
     fn push_code(&mut self, text: &str) {
         let mut style = self.style;
         style.code = true;
+        style.color = Some(AnsiColor::Rgb(225, 111, 100));
+        style.background = Some(AnsiColor::Rgb(42, 52, 58));
         self.push_styled(text, style);
     }
 
     fn push_styled(&mut self, text: &str, style: SpanStyle) {
         if text.is_empty() {
             return;
+        }
+
+        if let Some(table) = &mut self.table {
+            if table.in_cell {
+                table.current_cell.spans.push(StyledSpan {
+                    text: text.to_string(),
+                    style,
+                });
+                return;
+            }
         }
 
         self.current.spans.push(StyledSpan {
@@ -481,16 +769,16 @@ impl MarkdownRenderer {
         let mut widths = vec![0; columns];
         for row in &table.rows {
             for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(cell.len());
+                widths[index] = widths[index].max(cell.text().len());
             }
         }
 
         for (row_index, row) in table.rows.iter().enumerate() {
             self.lines
-                .push(StyledLine::plain(format_table_row(row, &widths)));
+                .push(format_table_row(row, &widths, row_index == 0));
             if row_index == 0 && table.header_done {
                 self.lines
-                    .push(StyledLine::plain(format_table_rule(&widths)));
+                    .push(styled_plain(format_table_rule(&widths), subtle_style()));
             }
         }
     }
@@ -516,60 +804,19 @@ fn styled_plain(text: impl Into<String>, style: SpanStyle) -> StyledLine {
 
 impl CodeHighlighter {
     fn new() -> Self {
-        let syntax_set = SyntaxSet::load_defaults_newlines();
-        let theme_set = ThemeSet::load_defaults();
-        let theme = theme_set
-            .themes
-            .get("base16-ocean.dark")
-            .or_else(|| theme_set.themes.values().next())
-            .cloned()
-            .unwrap_or_default();
-
-        Self { syntax_set, theme }
+        Self
     }
 
     fn highlight(&self, block: CodeBlock) -> Vec<StyledLine> {
-        let Some(language) = block.language.as_deref() else {
-            return plain_code_lines(&block.content);
-        };
-        let Some(syntax) = self
-            .syntax_set
-            .find_syntax_by_token(language)
-            .or_else(|| self.syntax_set.find_syntax_by_extension(language))
-        else {
-            return plain_code_lines(&block.content);
-        };
-
-        let mut highlighter = HighlightLines::new(syntax, &self.theme);
-        block
-            .content
-            .lines()
-            .map(|line| {
-                let ranges = highlighter
-                    .highlight_line(line, &self.syntax_set)
-                    .unwrap_or_else(|_| Vec::new());
-                if ranges.is_empty() {
-                    styled_plain(line, code_style())
-                } else {
-                    StyledLine {
-                        spans: ranges
-                            .into_iter()
-                            .map(|(style, text)| StyledSpan {
-                                text: text.to_string(),
-                                style: syntect_span_style(style),
-                            })
-                            .collect(),
-                    }
-                }
-            })
-            .collect()
+        let _language = block.language.as_deref();
+        plain_code_lines(&block.content)
     }
 }
 
 fn plain_code_lines(content: &str) -> Vec<StyledLine> {
     content
         .lines()
-        .map(|line| styled_plain(line, code_style()))
+        .map(|line| indent_code_line(styled_plain(line, code_style())))
         .collect()
 }
 
@@ -580,22 +827,15 @@ fn code_style() -> SpanStyle {
     }
 }
 
-fn syntect_span_style(style: SyntectStyle) -> SpanStyle {
-    SpanStyle {
-        bold: style
-            .font_style
-            .contains(syntect::highlighting::FontStyle::BOLD),
-        italic: style
-            .font_style
-            .contains(syntect::highlighting::FontStyle::ITALIC),
-        code: true,
-        dim: false,
-        color: Some(AnsiColor::Rgb(
-            style.foreground.r,
-            style.foreground.g,
-            style.foreground.b,
-        )),
-    }
+fn indent_code_line(mut line: StyledLine) -> StyledLine {
+    line.spans.insert(
+        0,
+        StyledSpan {
+            text: "  ".to_string(),
+            style: subtle_style(),
+        },
+    );
+    line
 }
 
 fn code_language(language: &str) -> Option<String> {
@@ -619,10 +859,42 @@ fn heading_depth(level: HeadingLevel) -> usize {
 
 fn heading_color(level: HeadingLevel) -> AnsiColor {
     match level {
-        HeadingLevel::H1 => AnsiColor::Magenta,
-        HeadingLevel::H2 => AnsiColor::Cyan,
-        _ => AnsiColor::Yellow,
+        HeadingLevel::H1 => AnsiColor::Rgb(146, 196, 255),
+        HeadingLevel::H2 => AnsiColor::Rgb(111, 187, 214),
+        _ => AnsiColor::Rgb(234, 192, 115),
     }
+}
+
+fn heading_indent(level: HeadingLevel) -> usize {
+    match level {
+        HeadingLevel::H1 | HeadingLevel::H2 => 0,
+        HeadingLevel::H3 => 1,
+        _ => 2,
+    }
+}
+
+fn subtle_style() -> SpanStyle {
+    SpanStyle {
+        dim: true,
+        color: Some(AnsiColor::Rgb(111, 123, 130)),
+        ..SpanStyle::default()
+    }
+}
+
+fn table_style(header: bool) -> SpanStyle {
+    SpanStyle {
+        bold: header,
+        color: Some(if header {
+            AnsiColor::Rgb(220, 226, 232)
+        } else {
+            AnsiColor::Rgb(181, 192, 199)
+        }),
+        ..SpanStyle::default()
+    }
+}
+
+fn table_stripe_color() -> AnsiColor {
+    AnsiColor::Rgb(14, 35, 42)
 }
 
 fn image_label(title: CowStr<'_>, dest_url: CowStr<'_>) -> String {
@@ -633,27 +905,69 @@ fn image_label(title: CowStr<'_>, dest_url: CowStr<'_>) -> String {
     }
 }
 
-fn format_table_row(row: &[String], widths: &[usize]) -> String {
-    let cells = widths
-        .iter()
-        .enumerate()
-        .map(|(index, width)| {
-            format!(
-                " {:width$} ",
-                row.get(index).map_or("", String::as_str),
-                width = width
-            )
-        })
-        .collect::<Vec<_>>();
-    format!("|{}|", cells.join("|"))
+fn trim_table_cell(cell: TableCell) -> TableCell {
+    let text = cell.text();
+    let trimmed = text.trim();
+    if trimmed == text {
+        return cell;
+    }
+
+    let Some(style) = cell.spans.first().map(|span| span.style) else {
+        return cell;
+    };
+
+    TableCell {
+        spans: vec![StyledSpan {
+            text: trimmed.to_string(),
+            style,
+        }],
+    }
+}
+
+fn format_table_row(row: &[TableCell], widths: &[usize], header: bool) -> StyledLine {
+    let mut spans = Vec::new();
+
+    for (index, width) in widths.iter().enumerate() {
+        if index > 0 {
+            spans.push(StyledSpan {
+                text: " │ ".to_string(),
+                style: subtle_style(),
+            });
+        }
+
+        let cell = row.get(index);
+        let cell_width = cell.map_or(0, |cell| cell.text().len());
+        if let Some(cell) = cell {
+            for span in &cell.spans {
+                let mut style = span.style;
+                if header {
+                    style.bold = true;
+                    style.color = style.color.or(Some(AnsiColor::Rgb(220, 226, 232)));
+                }
+                spans.push(StyledSpan {
+                    text: span.text.clone(),
+                    style,
+                });
+            }
+        }
+
+        if *width > cell_width {
+            spans.push(StyledSpan {
+                text: " ".repeat(*width - cell_width),
+                style: table_style(header),
+            });
+        }
+    }
+
+    StyledLine { spans }
 }
 
 fn format_table_rule(widths: &[usize]) -> String {
     let cells = widths
         .iter()
-        .map(|width| format!("{}-", "-".repeat(*width + 2)))
+        .map(|width| "─".repeat(*width))
         .collect::<Vec<_>>();
-    format!("|{}|", cells.join("|"))
+    cells.join("─┼─")
 }
 
 #[cfg(test)]
@@ -682,25 +996,115 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        assert!(text.contains("- one"));
+        assert!(text.contains("• one"));
         assert!(text.contains("fn main() {}"));
         assert!(!text.contains("```"));
-        assert!(text.contains("| A | B |"));
-        assert!(text.contains("| 1 | 2 |"));
+        assert!(text.contains("A │ B"));
+        assert!(text.contains("1 │ 2"));
     }
 
     #[test]
-    fn highlights_known_language_code_blocks() {
+    fn keeps_inline_code_inside_table_cells() {
+        let doc = render_markdown(
+            "| Action | Path |\n| - | - |\n| Modify | `.git/config` (via `git remote add`) |\n| Create | `src/admin-ui/auth.ts` |\n",
+        );
+        let text = doc
+            .lines
+            .iter()
+            .map(StyledLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(text.contains("Modify │ .git/config (via git remote add)"));
+        assert!(text.contains("Create │ src/admin-ui/auth.ts"));
+        assert!(!text.contains(".git/configsrc/admin-ui/auth.ts"));
+        assert!(
+            doc.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.text == ".git/config" && span.style.code)
+        );
+    }
+
+    #[test]
+    fn wraps_table_cells_to_available_width() {
+        let doc = render_markdown(
+            "| Area | Local state | Upstream state | Resolution |\n| - | - | - | - |\n| `admin-html.ts` | 1,144-line monolithic UI | 1-line re-export to admin-ui/ | Replace with re-export; port features to admin-ui/ |\n",
+        );
+        let wrapped = wrap_lines(&doc.lines, 64);
+        let text = wrapped.iter().map(StyledLine::text).collect::<Vec<_>>();
+
+        assert!(text.iter().all(|line| line.chars().count() <= 64));
+        assert!(
+            text.iter()
+                .any(|line| line.contains("Replace with") && line.contains('│'))
+        );
+        assert!(text.iter().any(|line| line.contains("port features")));
+        assert!(text.iter().any(|line| line.contains("to admin-ui/")));
+        assert!(
+            wrapped
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.text == "admin-html.ts" && span.style.code)
+        );
+    }
+
+    #[test]
+    fn stripes_alternating_wrapped_table_rows() {
+        let doc = render_markdown(
+            "| A | B |\n| - | - |\n| first | wraps across several words |\n| second | plain |\n",
+        );
+        let wrapped = wrap_lines(&doc.lines, 24);
+        let first_row = wrapped
+            .iter()
+            .find(|line| line.text().contains("first"))
+            .expect("first row should render");
+        let second_row = wrapped
+            .iter()
+            .find(|line| line.text().contains("second"))
+            .expect("second row should render");
+
+        assert!(
+            first_row
+                .spans
+                .iter()
+                .any(|span| span.style.background == Some(table_stripe_color()))
+        );
+        assert!(
+            second_row
+                .spans
+                .iter()
+                .all(|span| span.style.background != Some(table_stripe_color()))
+        );
+    }
+
+    #[test]
+    fn indents_known_language_code_blocks_without_block_colors() {
         let doc = render_markdown("```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n");
         let text = doc.lines.iter().map(StyledLine::text).collect::<Vec<_>>();
 
-        assert!(text.iter().any(|line| line.contains("fn main")));
+        assert!(text.iter().any(|line| line.starts_with("  fn main")));
         assert!(!text.iter().any(|line| line.contains("```")));
-        assert!(doc.lines.iter().any(|line| {
-            line.spans
-                .iter()
-                .any(|span| matches!(span.style.color, Some(AnsiColor::Rgb(_, _, _))))
-        }));
+        assert_code_block_has_no_block_colors(&doc);
+    }
+
+    #[test]
+    fn keeps_comment_styling_on_comment_line_only() {
+        let doc = render_markdown("```python\n# comment\nassert True\n```\n");
+        let comment = doc
+            .lines
+            .iter()
+            .find(|line| line.text().contains("# comment"))
+            .expect("comment line should render");
+        let assertion = doc
+            .lines
+            .iter()
+            .find(|line| line.text().contains("assert True"))
+            .expect("assertion line should render");
+
+        assert_eq!(comment.text(), "  # comment");
+        assert_eq!(assertion.text(), "  assert True");
+        assert_code_block_has_no_block_colors(&doc);
     }
 
     #[test]
@@ -720,7 +1124,7 @@ mod tests {
             doc.lines
                 .iter()
                 .flat_map(|line| line.spans.iter())
-                .any(|span| span.text == "alpha" && span.style.code)
+                .any(|span| span.text == "alpha" && span.style.code && span.style.color.is_none())
         );
     }
 
@@ -732,5 +1136,17 @@ mod tests {
 
         assert_eq!(text.join(" "), "alpha beta gamma delta");
         assert!(text.iter().all(|line| line.len() <= 10));
+    }
+
+    fn assert_code_block_has_no_block_colors(doc: &RenderedDocument) {
+        assert!(
+            doc.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| {
+                    span.text.trim().is_empty()
+                        || (span.style.background.is_none() && span.style.color.is_none())
+                })
+        );
     }
 }
