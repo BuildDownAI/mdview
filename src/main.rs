@@ -16,10 +16,10 @@ use mdview::{RenderedDocument, StyledLine, render_markdown, to_ratatui_line, wra
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
-    style::{Modifier, Style},
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
 #[derive(Parser, Debug)]
@@ -53,33 +53,64 @@ fn run_viewer(
 
     loop {
         let viewport = terminal.terminal.size()?;
-        let content_height = viewport.height.saturating_sub(3).max(1);
-        let wrapped = wrap_lines(&document.lines, viewport.width.saturating_sub(2).max(1));
+        let content_height = viewport.height.saturating_sub(2).max(1);
+        let horizontal_margin = reading_margin(viewport.width);
+        let content_width = viewport
+            .width
+            .saturating_sub(horizontal_margin.saturating_mul(2))
+            .max(1);
+        let wrapped = wrap_lines(&document.lines, content_width);
         clamp_scroll(&mut scroll, wrapped.len(), content_height);
 
         terminal.terminal.draw(|frame| {
+            frame.render_widget(Clear, frame.area());
+            frame.render_widget(
+                Block::default().style(Style::default().bg(page_background())),
+                frame.area(),
+            );
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(1), Constraint::Length(1)])
                 .split(frame.area());
+            let content_area = inset_horizontal(chunks[0], horizontal_margin);
 
             let visible = visible_lines(&wrapped, scroll, content_height);
             let paragraph = Paragraph::new(visible)
                 .block(Block::default().borders(Borders::NONE))
+                .style(
+                    Style::default()
+                        .fg(Color::Rgb(196, 205, 211))
+                        .bg(page_background()),
+                )
                 .wrap(Wrap { trim: false });
-            frame.render_widget(paragraph, chunks[0]);
+            frame.render_widget(paragraph, content_area);
 
             let percent = progress_percent(scroll, wrapped.len(), content_height);
             let status = Line::from(vec![
                 Span::styled(
-                    filename.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
+                    format!(" {} ", filename),
+                    Style::default()
+                        .fg(Color::Rgb(245, 214, 112))
+                        .bg(Color::Rgb(94, 55, 179))
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("  {}%  ", percent)),
-                Span::raw("q quit  j/k scroll  space/b page  g/G top/bottom"),
+                Span::styled(
+                    format!("  {:>3}%  ", percent),
+                    Style::default()
+                        .fg(Color::Rgb(166, 176, 184))
+                        .bg(status_background()),
+                ),
+                Span::styled(
+                    "q quit  j/k scroll  space/b page  g/G top/bottom",
+                    Style::default()
+                        .fg(Color::Rgb(126, 137, 145))
+                        .bg(status_background()),
+                ),
             ]);
             frame.render_widget(
-                Paragraph::new(status).block(Block::default().borders(Borders::TOP)),
+                Paragraph::new(status)
+                    .block(Block::default().borders(Borders::NONE))
+                    .style(Style::default().bg(status_background())),
                 chunks[1],
             );
         })?;
@@ -96,6 +127,30 @@ fn run_viewer(
     }
 
     Ok(())
+}
+
+fn reading_margin(width: u16) -> u16 {
+    match width {
+        0..=72 => 1,
+        73..=118 => 2,
+        _ => 4,
+    }
+}
+
+fn inset_horizontal(area: Rect, margin: u16) -> Rect {
+    Rect {
+        x: area.x.saturating_add(margin),
+        width: area.width.saturating_sub(margin.saturating_mul(2)),
+        ..area
+    }
+}
+
+fn page_background() -> Color {
+    Color::Rgb(9, 28, 35)
+}
+
+fn status_background() -> Color {
+    Color::Rgb(31, 38, 43)
 }
 
 fn visible_lines(lines: &[StyledLine], scroll: usize, height: u16) -> Vec<Line<'static>> {
