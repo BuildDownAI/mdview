@@ -60,6 +60,10 @@ pub fn first_match_at_or_after(matches: &[Match], line: usize) -> usize {
 /// `current_style` for the hit whose `current` flag is set. Other span attributes
 /// (bold/italic/code) are preserved; `dim` is cleared for contrast. A line with no
 /// hits is returned unchanged.
+///
+/// `color` and `background` come from the supplied style (replacing the span's own);
+/// only bold/italic/code are preserved. `hits` must be non-overlapping and sorted by
+/// ascending `start`, as produced by `find_matches`.
 pub fn highlight_line(
     line: &StyledLine,
     hits: &[LineHit],
