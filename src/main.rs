@@ -57,7 +57,6 @@ fn run_viewer(
     let mut mode = Mode::Normal;
     let mut query: Option<String> = None;
     let mut current_match = 0usize;
-    let mut status_message: Option<String> = None;
 
     let filename = file
         .file_name()
@@ -124,7 +123,6 @@ fn run_viewer(
                 &matches,
                 current_match,
                 &query,
-                &status_message,
             );
             frame.render_widget(
                 Paragraph::new(status)
@@ -151,10 +149,7 @@ fn run_viewer(
                         KeyCode::Enter => {
                             if !buffer.is_empty() {
                                 let found = find_matches(&wrapped, &buffer);
-                                if found.is_empty() {
-                                    status_message = Some("Pattern not found".to_string());
-                                } else {
-                                    status_message = None;
+                                if !found.is_empty() {
                                     current_match = first_match_at_or_after(&found, scroll);
                                     scroll_to_match(&mut scroll, &found, current_match, content_height);
                                 }
@@ -170,7 +165,6 @@ fn run_viewer(
                             KeyCode::Esc => {
                                 if query.is_some() {
                                     query = None;
-                                    status_message = None;
                                     current_match = 0;
                                 } else {
                                     break;
@@ -178,7 +172,6 @@ fn run_viewer(
                             }
                             KeyCode::Char('/') => {
                                 mode = Mode::Input(String::new());
-                                status_message = None;
                             }
                             KeyCode::Char('n') | KeyCode::Char('N') => {
                                 if !matches.is_empty() {
@@ -267,7 +260,6 @@ fn status_bar(
     matches: &[Match],
     current_match: usize,
     query: &Option<String>,
-    status_message: &Option<String>,
 ) -> Line<'static> {
     if let Mode::Input(buffer) = mode {
         return Line::from(Span::styled(
@@ -294,14 +286,14 @@ fn status_bar(
         ),
     ];
 
-    if let Some(message) = status_message {
+    if query.is_some() && matches.is_empty() {
         spans.push(Span::styled(
-            format!("{}  ", message),
+            "Pattern not found  ".to_string(),
             Style::default()
                 .fg(Color::Rgb(225, 150, 140))
                 .bg(status_background()),
         ));
-    } else if query.is_some() && !matches.is_empty() {
+    } else if query.is_some() {
         spans.push(Span::styled(
             format!("match {}/{}  ", current_match + 1, matches.len()),
             Style::default()
