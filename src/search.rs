@@ -344,4 +344,30 @@ mod tests {
         assert_eq!(result.spans[1].style.background, Some(AnsiColor::Yellow));
         assert_eq!(result.spans[2].style.background, Some(AnsiColor::Yellow));
     }
+
+    #[test]
+    fn highlight_marks_current_and_other_hits_distinctly() {
+        let original = StyledLine::plain("foo and foo");
+        // Two hits for "foo": the second is the current one.
+        let hits = vec![
+            LineHit { start: 0, end: 3, current: false },
+            LineHit { start: 8, end: 11, current: true },
+        ];
+        let result = highlight_line(&original, &hits, match_style(), current_style());
+        let texts: Vec<&str> = result.spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(texts, vec!["foo", " and ", "foo"]);
+        assert_eq!(result.spans[0].style.background, Some(AnsiColor::Yellow));
+        assert_eq!(result.spans[1].style.background, None);
+        assert_eq!(result.spans[2].style.background, Some(AnsiColor::Green));
+    }
+
+    #[test]
+    fn highlight_hit_at_line_end() {
+        let original = StyledLine::plain("see foo");
+        let hits = vec![LineHit { start: 4, end: 7, current: false }];
+        let result = highlight_line(&original, &hits, match_style(), current_style());
+        let texts: Vec<&str> = result.spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(texts, vec!["see ", "foo"]);
+        assert_eq!(result.spans[1].style.background, Some(AnsiColor::Yellow));
+    }
 }
