@@ -5,6 +5,8 @@ use ratatui::{
 };
 use textwrap::Options as WrapOptions;
 
+pub mod search;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StyledSpan {
     pub text: String,
