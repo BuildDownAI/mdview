@@ -47,6 +47,15 @@ pub fn next_index(current: usize, len: usize, forward: bool) -> usize {
     }
 }
 
+/// Ordinal of the first match on or after `line`; wraps to 0 if none is below.
+/// Returns 0 for an empty match list.
+pub fn first_match_at_or_after(matches: &[Match], line: usize) -> usize {
+    matches
+        .iter()
+        .position(|found| found.line >= line)
+        .unwrap_or(0)
+}
+
 fn find_in_line(
     text: &str,
     query: &str,
@@ -168,5 +177,28 @@ mod tests {
     #[test]
     fn next_index_empty_is_zero() {
         assert_eq!(next_index(0, 0, true), 0);
+    }
+
+    #[test]
+    fn first_match_at_or_after_finds_match_below_line() {
+        let matches = vec![
+            Match { line: 2, start: 0, end: 1 },
+            Match { line: 5, start: 0, end: 1 },
+        ];
+        assert_eq!(first_match_at_or_after(&matches, 3), 1);
+    }
+
+    #[test]
+    fn first_match_at_or_after_wraps_when_none_below() {
+        let matches = vec![
+            Match { line: 1, start: 0, end: 1 },
+            Match { line: 2, start: 0, end: 1 },
+        ];
+        assert_eq!(first_match_at_or_after(&matches, 9), 0);
+    }
+
+    #[test]
+    fn first_match_at_or_after_empty_list_is_zero() {
+        assert_eq!(first_match_at_or_after(&[], 0), 0);
     }
 }
