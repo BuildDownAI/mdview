@@ -19,10 +19,13 @@ pub struct LineHit {
 /// All non-overlapping matches, left-to-right, in document order.
 /// Smart-case: case-insensitive (ASCII) unless `query` contains an uppercase
 /// character. An empty query returns no matches.
+/// Unicode note: matching is byte-exact (no normalization); both the text and
+/// the query are expected to use the same normalization form (NFC).
 pub fn find_matches(lines: &[StyledLine], query: &str) -> Vec<Match> {
     if query.is_empty() {
         return Vec::new();
     }
+    // A Unicode uppercase char forces case-sensitive mode; eq_ignore_ascii_case folds ASCII only.
     let case_sensitive = query.chars().any(char::is_uppercase);
     let mut matches = Vec::new();
     for (index, line) in lines.iter().enumerate() {
@@ -64,7 +67,6 @@ fn find_in_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StyledLine;
 
     fn line(text: &str) -> StyledLine {
         StyledLine::plain(text)
