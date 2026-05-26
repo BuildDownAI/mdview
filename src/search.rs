@@ -34,6 +34,19 @@ pub fn find_matches(lines: &[StyledLine], query: &str) -> Vec<Match> {
     matches
 }
 
+/// Next match ordinal, wrapping around. `forward = false` goes backward.
+/// Returns 0 for an empty match list.
+pub fn next_index(current: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    }
+}
+
 fn find_in_line(
     text: &str,
     query: &str,
@@ -138,5 +151,22 @@ mod tests {
         assert_eq!(matches.len(), 1);
         let found = matches[0];
         assert_eq!(&lines[0].text()[found.start..found.end], "résumé");
+    }
+
+    #[test]
+    fn next_index_wraps_forward() {
+        assert_eq!(next_index(0, 3, true), 1);
+        assert_eq!(next_index(2, 3, true), 0);
+    }
+
+    #[test]
+    fn next_index_wraps_backward() {
+        assert_eq!(next_index(0, 3, false), 2);
+        assert_eq!(next_index(2, 3, false), 1);
+    }
+
+    #[test]
+    fn next_index_empty_is_zero() {
+        assert_eq!(next_index(0, 0, true), 0);
     }
 }
