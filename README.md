@@ -39,8 +39,16 @@ Keybindings:
 - `b` / PageUp: page up
 - `g`: top
 - `G`: bottom
+- `/`: search (type a query, then Enter)
+- `n` / `N`: next / previous match
+- `Esc`: clear an active search (or quit when no search is active)
 
 Supported Markdown includes headings, emphasis, inline code, syntax-highlighted fenced code blocks, links, blockquotes, lists, horizontal rules, and tables. Code fences are not shown in the rendered view.
+
+Search is literal and smart-case: matching ignores case unless the query contains an
+uppercase letter. All matches are highlighted while a search is active, and `n`/`N` cycle
+through them. A multi-word query that wraps across a line break in the rendered view is not
+matched, because search runs over the wrapped lines as displayed.
 
 ## License
 
